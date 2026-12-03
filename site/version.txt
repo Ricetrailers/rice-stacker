@@ -1,1 +1,1 @@
-Rice Stacker, published from GitHub branch current on 2026-11-25. Board with cards, who-stacked-it labels, ERP loads, learned stacking.
+Rice Stacker, published from GitHub branch current on 2026-12-03. New load filter and parts links, view page, ship-out check with tires, TIN and lug nuts, test load, shipping calendar.

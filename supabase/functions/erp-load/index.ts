@@ -115,7 +115,8 @@ Deno.serve(async (req) => {
   try {
     const { data: known } = await supabase.from("rs_erp_tires").select("model_code,tire,axle");
     for (const k of known ?? []) byModel.set(k.model_code as string, { tire: k.tire as string, axle: k.axle as string });
-    const sched = list<{ serial_number: string; model_code: string; tire_description: string | null; axle_type: string | null }>(
+    // The full pull only runs with the sync. A single load lookup uses what the last sync learned.
+    const sched = !body.sync ? [] : list<{ serial_number: string; model_code: string; tire_description: string | null; axle_type: string | null }>(
       await call("production_schedule_export_with_order_ship_to_and_trailer_de", { production_date: iso(0), limit: 1000 }));
     const fresh = new Map<string, Tire>();
     for (const r of sched) {
@@ -129,7 +130,7 @@ Deno.serve(async (req) => {
   // Weight rating of each model, so the app can pick the usual tire when the ERP has shown none yet.
   const gvwr = new Map<string, number>();
   try {
-    for (let offset = 0; offset < 3000; offset += 400) {
+    for (let offset = 0; body.sync && offset < 3000; offset += 400) {
       const page = list<{ model_code: string; gvwr: number | null }>(await call("list_models", { limit: 400, offset }));
       for (const m of page) if (m.gvwr) gvwr.set(m.model_code, m.gvwr);
       if (page.length < 400) break;
