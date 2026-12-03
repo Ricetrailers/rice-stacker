@@ -774,3 +774,11 @@ header.top{height:auto;min-height:52px;flex-wrap:wrap;padding:10px 16px;gap:8px 
 .legdot.st-ready{background:#2e9e52}.legdot.st-prepped{background:#c07f10}
 .calsplit{grid-template-columns:250px 1fr}
 .wcell .calload.ev-pickup{white-space:normal;overflow:visible}
+/* board / shipping calendar switch */
+.hometabs{display:flex;gap:4px;border-bottom:2px solid var(--line);margin:4px 0 16px}
+.hometab{display:flex;align-items:baseline;gap:9px;padding:11px 20px 10px;border:0;background:none;cursor:pointer;font:600 17px/1 Barlow,sans-serif;letter-spacing:.02em;color:var(--muted);border-bottom:3px solid transparent;margin-bottom:-2px;border-radius:8px 8px 0 0}
+.hometab:hover{color:var(--ink);background:var(--panel2)}
+.hometab.on{color:var(--ink);border-bottom-color:var(--accent);background:var(--panel)}
+.hometab-count{font:500 12px/1 Barlow,sans-serif;color:var(--muted);letter-spacing:0}
+.hometab.on .hometab-count{color:var(--accent)}
+@media (max-width:640px){.hometab{flex:1;justify-content:center;padding:11px 8px 10px;font-size:15px}.hometab-count{display:none}}

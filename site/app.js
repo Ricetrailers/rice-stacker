@@ -2047,10 +2047,10 @@ function renderHome(root) {
       return b;
     })()
   ]);
-  function viewBtn(id, label) {
-    return h('button', { class: 'btn small' + (currentHomeView === id ? ' primary' : ' ghost'), onclick: function () {
+  function viewBtn(id, label, count) {
+    return h('button', { class: 'hometab' + (currentHomeView === id ? ' on' : ''), role: 'tab', 'aria-selected': String(currentHomeView === id), onclick: function () {
       changeHomeView(id);
-    } }, [label]);
+    } }, [h('span', { class: 'hometab-name' }, [label]), count ? h('span', { class: 'hometab-count' }, [count]) : null]);
   }
   var stages = [
     ['New loads', active.filter(function(l){return workflowStage(l) === 0;}), 'Upload paperwork and plan the load.'],
@@ -2069,7 +2069,12 @@ function renderHome(root) {
   root.appendChild(h('div', {class:'home workflow-home'}, [h('div',{class:'home-inner'},[
     h('div',{class:'homehead'},[
       h('div',null,[h('h1',null,[isYard() ? 'Yard work' : 'Load dashboard']),h('p',{class:'sub'},['Prepare → Stack → Ship. Open a load to see its details and next step.'])]),
-      h('div',{class:'viewtoggle'},[isYard()?null:h('button',{class:'btn primary',onclick:newLoad},['+ New load']),isYard()?null:h('button',{class:'btn',title:'Stack trailers to see if they fit, without making a load',onclick:startTestLoad},['\ud83e\uddea Test load']),viewBtn('board',isYard()?'Daily view':'Overview'),viewBtn('cal','Shipping calendar')])
+      isYard()?null:h('div',{class:'viewtoggle'},[h('button',{class:'btn primary',onclick:newLoad},['+ New load']),h('button',{class:'btn',title:'Stack trailers to see if they fit, without making a load',onclick:startTestLoad},['\ud83e\uddea Test load'])])
+    ]),
+    // The two views of the same loads, as tabs of their own, apart from the action buttons.
+    h('div',{class:'hometabs',role:'tablist','aria-label':'Dashboard view'},[
+      viewBtn('board',isYard()?'Daily view':'Board',active.length+(active.length===1?' load':' loads')),
+      viewBtn('cal','Shipping calendar',(function(){var t=todayStr(),n=state.loads.filter(function(l){return l.truckDate&&l.truckDate>=t&&(l.status||'prep')!=='picked';}).length;return n?n+' on the calendar':'nothing booked yet';})())
     ]),
     isYard() || currentHomeView==='cal' ? null : (function () {
       var waiting = (erp.loaded ? erpUnstarted() : []).filter(function (r) { return erpKind(r) === 'stack' && !erpIsOld(r); }), done = waiting.filter(function (r) { return erpProgress(r).ready; }).length;
@@ -3076,7 +3081,7 @@ function renderEditor(root, ld) {
       });
       if (index === 0) window.dispatchEvent(new Event('resize'));
     }
-    loadTabs.appendChild(h('button', { class: 'load-page-tab backtab', title: 'Back to the board', onclick: function () { go('home'); } }, ['← Board']));
+    loadTabs.appendChild(h('button', { class: 'load-page-tab backtab', title: 'Back to the board', onclick: function () { go('home'); } }, [(isYard() ? yardHomeView : homeView) === 'cal' ? '\u2190 Calendar' : '\u2190 Board']));
     tabGroups.forEach(function (group, index) {
       if (ld.test && index > 0) return;
       var button = h('button', { class: 'load-page-tab', role: 'tab', onclick: function () { selectLoadPage(index); } }, [group[0]]);
@@ -4264,6 +4269,7 @@ function stackPicture(ld) {
   svg.appendChild(g);
   return svg;
 }
+function backLabel() { return (isYard() ? yardHomeView : homeView) === 'cal' ? '\u2190 Back to calendar' : '\u2190 Back to board'; }
 function openLoad(ld) {
   if ((ld.status || 'prep') === 'picked' && ld.ship && ld.ship.shippedAt) go('ship', ld.id);
   else if (isYard()) go('editor', ld.id);
@@ -4303,7 +4309,7 @@ function renderView(root, ld) {
   root.appendChild(h('div', { class: 'home shipwrap viewwrap' }, [h('div', { class: 'home-inner' }, [
     h('div', { class: 'homehead' }, [
       h('div', { class: 'viewtitle' }, [
-        h('button', { class: 'btn backbtn', onclick: function () { go('home'); } }, ['← Back to board']),
+        h('button', { class: 'btn backbtn', onclick: function () { go('home'); } }, [backLabel()]),
         h('div', null, [h('h1', null, [(ld.loadNo ? '#' + ld.loadNo + ' · ' : '') + (ld.customer || 'No customer')]),
           h('p', { class: 'sub' }, [[ld.address, er && er.head.ship_date ? 'Ships ' + erpShip(er.head.ship_date) : ld.date, er ? erpHow(er.head) : '', ld.truckDate ? 'Truck ' + bookingStr(ld) : ''].filter(Boolean).join(' · ')])])
       ]),
@@ -4319,7 +4325,7 @@ function renderView(root, ld) {
     card('Tires, wheels and lug nuts', tireRows),
     card('Parts', partRows),
     (ld.photos || []).length ? card('Photos', [grid]) : null,
-    h('div', { class: 'shipfoot' }, [h('button', { class: 'btn backbtn', onclick: function () { go('home'); } }, ['← Back to board'])])
+    h('div', { class: 'shipfoot' }, [h('button', { class: 'btn backbtn', onclick: function () { go('home'); } }, [backLabel()])])
   ])]));
 }
 function shipRec(ld) { if (!ld.ship || typeof ld.ship !== 'object') ld.ship = {}; var r = ld.ship; ['trailers', 'tires', 'tins', 'lugs', 'items', 'partsLoads', 'sign'].forEach(function (k) { if (!r[k]) r[k] = {}; }); return r; }
@@ -4502,7 +4508,7 @@ function renderShip(root, ld) {
   root.appendChild(h('div', { class: 'home shipwrap' }, [h('div', { class: 'home-inner' }, [
     h('div', { class: 'homehead' }, [
       h('div', null, [h('h1', null, [(done ? 'Shipped' : 'Ship out') + ' · ' + (ld.loadNo ? '#' + ld.loadNo : 'Load')]), h('p', { class: 'sub' }, [[ld.customer, ld.address, ld.truckDate ? 'Truck ' + bookingStr(ld) : ''].filter(Boolean).join(' · ')])]),
-      h('div', { class: 'viewtoggle noprint' }, [h('button', { class: 'btn backbtn', onclick: function () { go('home'); } }, ['← Back to board']), h('button', { class: 'btn ghost', onclick: function () { go(isYard() ? 'editor' : 'view', ld.id); } }, ['View load'])])
+      h('div', { class: 'viewtoggle noprint' }, [h('button', { class: 'btn backbtn', onclick: function () { go('home'); } }, [backLabel()]), h('button', { class: 'btn ghost', onclick: function () { go(isYard() ? 'editor' : 'view', ld.id); } }, ['View load'])])
     ]),
     erpFor(ld) && erpFor(ld).head.notes ? h('div', { class: 'erpnote' }, [erpFor(ld).head.notes]) : null,
     erpNotDone ? h('div', { class: 'shipnote noprint' }, ['Heads up: the ERP shows ' + erpNotDone + ' of these trailers as not finished. This does not stop the load from shipping.']) : null,
