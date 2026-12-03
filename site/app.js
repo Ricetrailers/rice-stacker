@@ -477,6 +477,8 @@ var dirtySince = null;
 var manualSave = false;
 function markDirty() {
   if (practiceSession) return;
+  if (testLoad) keepTestLoad();
+  if (editor && isTestLoad(editor.ld) && route.view === 'editor') { updateSaveChip(); if (!dirty) return; }
   dirty = true;
   if (!dirtySince) dirtySince = Date.now();
   updateSaveChip();
@@ -502,6 +504,11 @@ function updateSaveChip() {
     c.appendChild(h('span', null, [text]));
   }
   if (btn) btn.hidden = false;
+  if (route.view === 'editor' && testLoad && route.loadId === testLoad.id && !saving && !dirty) {
+    set('quiet', '\ud83e\uddea', 'Test load, not saved');
+    if (btn) { btn.disabled = true; btn.textContent = 'Not saved'; }
+    return;
+  }
   if (RS_STORAGE.mock) {
     if (saving || dirty) set('dirty', '●', 'DEV MODE — saving in-memory only');
     else set('quiet', '·', 'DEV MODE (no config.js)');
@@ -761,8 +768,83 @@ function goDraw(profileId) {
   route = { view: 'draw', loadId: null, profileId: profileId };
   renderRoute();
 }
+/* ---------- test load: stack trailers to see if they fit before there is an order ----------
+   A test load is never part of state.loads, so it cannot be saved to the system, show on the board or
+   reach the yard. It is kept in this browser only, so it is still there after a refresh. */
+var testLoad = null;
+try { var tl0 = JSON.parse(localStorage.getItem('rs_test_load') || 'null'); if (tl0 && tl0.test && Array.isArray(tl0.placements)) testLoad = tl0; } catch (e) {}
+function keepTestLoad() { try { if (testLoad) localStorage.setItem('rs_test_load', JSON.stringify(testLoad)); else localStorage.removeItem('rs_test_load'); } catch (e) {} }
+function isTestLoad(ld) { return !!(ld && testLoad && ld === testLoad); }
+function blankTestLoad(type) {
+  return { id: 'test-' + uid(), test: true, loadNo: 'TEST', customer: 'Test load', address: '', date: todayStr(), notes: '', placements: [], photos: [], tires: [], items: [], docs: [], status: 'open', prepped: false, type: type || 'stack', custPickup: false, truckCo: '', truckDate: '', truckTime: '', prepDate: '', prepTime: '', stackDate: '', stackTime: '', created: Date.now(), updated: Date.now() };
+}
+function startTestLoad() {
+  if (isYard()) return;
+  var scrim = h('div', { class: 'modal-scrim' });
+  function open(ld) { scrim.remove(); testLoad = ld; keepTestLoad(); go('editor', ld.id); }
+  var n = testLoad ? testLoad.placements.filter(function (pl) { var pr = getProfile(pl.profileId); return pr && pr.kind !== 'truck'; }).length : 0;
+  scrim.appendChild(h('div', { class: 'modal small' }, [
+    h('div', { class: 'modal-head' }, [h('h2', null, ['Test load']), h('button', { class: 'iconbtn', 'aria-label': 'Close', onclick: function () { scrim.remove(); } }, ['\u2715'])]),
+    h('div', { class: 'modal-body' }, [
+      h('p', { class: 'sub', style: 'margin:0 0 12px' }, ['Stack trailers to see if they fit before the order is typed up. A test load is not saved to the system and never shows on the board.']),
+      testLoad && n ? h('button', { class: 'btn primary', style: 'width:100%;justify-content:center;margin-bottom:8px', onclick: function () { open(testLoad); } }, ['Keep working on the test load you started (' + n + ' trailer' + (n > 1 ? 's' : '') + ')']) : null,
+      h('div', { style: 'display:flex;gap:8px' }, [
+        h('button', { class: 'btn' + (testLoad && n ? '' : ' primary'), style: 'flex:1;justify-content:center', onclick: function () { open(blankTestLoad('stack')); } }, ['New test: stack']),
+        h('button', { class: 'btn', style: 'flex:1;justify-content:center', onclick: function () { open(blankTestLoad('semi')); } }, ['New test: semi'])
+      ])
+    ])
+  ]));
+  scrim.addEventListener('mousedown', function (e) { if (e.target === scrim) scrim.remove(); });
+  document.body.appendChild(scrim);
+}
+/* Turn the test load into a real load once the trailers are sold. */
+function testToRealLoad() {
+  if (!testLoad) return;
+  var cust = h('input', { placeholder: 'Customer / destination', style: 'width:100%' });
+  var addr = h('textarea', { rows: 2, placeholder: 'Address (optional)', style: 'width:100%' });
+  var no = h('input', { value: nextLoadNo(), style: 'width:100%' });
+  var msg = h('div', { style: 'color:var(--bad);font-size:12.5px;min-height:16px' });
+  var scrim = h('div', { class: 'modal-scrim' });
+  [cust, addr, no].forEach(function (el) { el.addEventListener('keydown', function (e) { e.stopPropagation(); if (e.key === 'Escape') scrim.remove(); }); });
+  no.addEventListener('change', function () { var r = erp.rows[no.value.trim()]; if (r && !cust.value.trim()) cust.value = r.head.customer || ''; });
+  function lbl(t) { return h('label', { style: 'display:block;font:600 10.5px/1.8 Barlow,sans-serif;letter-spacing:.09em;text-transform:uppercase;color:var(--muted)' }, [t]); }
+  function make() {
+    var n = no.value.trim();
+    if (!n) { msg.textContent = 'Load number is required'; no.focus(); return; }
+    if (state.loads.some(function (l) { return String(l.loadNo) === n; })) { msg.textContent = 'Load #' + n + ' is already in Stacker'; no.focus(); return; }
+    if (!cust.value.trim()) { msg.textContent = 'Customer name is required'; cust.focus(); return; }
+    scrim.remove();
+    var ld = JSON.parse(JSON.stringify(testLoad)), r = erp.rows[n];
+    delete ld.test; ld.id = uid(); ld.loadNo = n; ld.customer = cust.value.trim(); ld.address = addr.value.trim(); ld.created = Date.now(); ld.updated = Date.now();
+    if (r) { ld.date = r.head.ship_date || ld.date; ld.notes = r.head.notes || ''; ld.custPickup = !!r.head.cust_pickup; }
+    openLoadTabs = openLoadTabs.filter(function (x) { return x !== testLoad.id; });
+    testLoad = null; keepTestLoad();
+    state.loads.unshift(ld); markDirty(); go('editor', ld.id);
+    toast('Load #' + n + ' made from the test load. It is saved and on the board now.');
+  }
+  scrim.appendChild(h('div', { class: 'modal small' }, [
+    h('div', { class: 'modal-head' }, [h('h2', null, ['Make it a real load']), h('button', { class: 'iconbtn', 'aria-label': 'Close', onclick: function () { scrim.remove(); } }, ['\u2715'])]),
+    h('div', { class: 'modal-body' }, [
+      h('p', { class: 'sub', style: 'margin:0 0 10px' }, ['The stack carries over as it is. If the order is already in the ERP, type its load number and the order ties to it.']),
+      lbl('Load number'), no, lbl('Customer'), cust, lbl('Address'), addr, msg,
+      h('button', { class: 'btn primary', style: 'width:100%;justify-content:center;margin-top:6px', onclick: make }, ['Make the load'])
+    ])
+  ]));
+  scrim.addEventListener('mousedown', function (e) { if (e.target === scrim) scrim.remove(); });
+  document.body.appendChild(scrim); no.select();
+}
+function testLoadBar(ld) {
+  return h('div', { class: 'testbar noprint' }, [
+    h('b', null, ['\ud83e\uddea Test load']),
+    h('span', null, ['Stack it like normal to see if the trailers fit. Nothing here is saved to the system. Length and height are at the bottom of the drawing.']),
+    h('span', { class: 'spacer' }),
+    h('button', { class: 'btn small', onclick: function () { confirmModal('Clear the test load and start over?', function () { var fresh = blankTestLoad(ld.type); openLoadTabs = openLoadTabs.filter(function (x) { return x !== ld.id; }); testLoad = fresh; keepTestLoad(); go('editor', fresh.id); }); } }, ['Start over']),
+    h('button', { class: 'btn small primary', onclick: testToRealLoad }, ['Make it a real load'])
+  ]);
+}
 function currentLoad() {
   if (!route.loadId) return null;
+  if (testLoad && route.loadId === testLoad.id) return testLoad;
   for (var i = 0; i < state.loads.length; i++) if (state.loads[i].id === route.loadId) return state.loads[i];
   return null;
 }
@@ -797,6 +879,7 @@ function renderTabs() {
   openLoadTabs.forEach(function (id) {
     var ld = null;
     for (var i = 0; i < state.loads.length; i++) if (state.loads[i].id === id) ld = state.loads[i];
+    if (!ld && testLoad && testLoad.id === id) ld = testLoad;
     sig.push('L' + id + ':' + (ld ? ld.loadNo : 'gone'));
   });
   openDrawTabs.forEach(function (id) {
@@ -820,13 +903,14 @@ function renderTabs() {
   tab('Loads', route.view === 'home', function () { go('home'); });
   tab('Library', route.view === 'library', function () { go('library'); });
   openLoadTabs = openLoadTabs.filter(function (id) {
-    return state.loads.some(function (l) { return l.id === id; });
+    return (testLoad && testLoad.id === id) || state.loads.some(function (l) { return l.id === id; });
   });
   openLoadTabs.forEach(function (id) {
     var ld = null;
     for (var i = 0; i < state.loads.length; i++) if (state.loads[i].id === id) ld = state.loads[i];
+    if (!ld) ld = testLoad;
     var active = route.view === 'editor' && route.loadId === id;
-    tab('🚛 ' + (ld.loadNo ? '#' + ld.loadNo : 'Load'), active, function () { go('editor', id); }, function () {
+    tab(ld.test ? '\ud83e\uddea Test load' : '🚛 ' + (ld.loadNo ? '#' + ld.loadNo : 'Load'), active, function () { go('editor', id); }, function () {
       openLoadTabs = openLoadTabs.filter(function (x) { return x !== id; });
       if (active) go('home'); else renderTabs();
     });
@@ -1955,7 +2039,7 @@ function renderHome(root) {
   root.appendChild(h('div', {class:'home workflow-home'}, [h('div',{class:'home-inner'},[
     h('div',{class:'homehead'},[
       h('div',null,[h('h1',null,[isYard() ? 'Yard work' : 'Load dashboard']),h('p',{class:'sub'},['Prepare → Stack → Ship. Open a load to see its details and next step.'])]),
-      h('div',{class:'viewtoggle'},[isYard()?null:h('button',{class:'btn primary',onclick:newLoad},['+ New load']),viewBtn('board',isYard()?'Daily view':'Overview'),viewBtn('cal','Schedule')])
+      h('div',{class:'viewtoggle'},[isYard()?null:h('button',{class:'btn primary',onclick:newLoad},['+ New load']),isYard()?null:h('button',{class:'btn',title:'Stack trailers to see if they fit, without making a load',onclick:startTestLoad},['\ud83e\uddea Test load']),viewBtn('board',isYard()?'Daily view':'Overview'),viewBtn('cal','Schedule')])
     ]),
     isYard() || currentHomeView==='cal' ? null : (function () {
       var waiting = (erp.loaded ? erpUnstarted() : []).filter(function (r) { return erpKind(r) === 'stack' && !erpIsOld(r); }), done = waiting.filter(function (r) { return erpProgress(r).ready; }).length;
@@ -2964,6 +3048,7 @@ function renderEditor(root, ld) {
     }
     loadTabs.appendChild(h('button', { class: 'load-page-tab backtab', title: 'Back to the board', onclick: function () { go('home'); } }, ['← Board']));
     tabGroups.forEach(function (group, index) {
+      if (ld.test && index > 0) return;
       var button = h('button', { class: 'load-page-tab', role: 'tab', onclick: function () { selectLoadPage(index); } }, [group[0]]);
       button.addEventListener('keydown', function (event) {
         var next = event.key === 'ArrowRight' ? (index + 1) % tabGroups.length : event.key === 'ArrowLeft' ? (index + tabGroups.length - 1) % tabGroups.length : event.key === 'Home' ? 0 : event.key === 'End' ? tabGroups.length - 1 : -1;
@@ -2971,8 +3056,9 @@ function renderEditor(root, ld) {
       });
       pageButtons.push(button); loadTabs.appendChild(button);
     });
-    loadTabs.appendChild(h('button', { class: 'load-page-tab', title: 'Check the load with the driver, sign, photograph and ship', onclick: function () { go('ship', ld.id); } }, ['Ship out']));
+    if (!ld.test) loadTabs.appendChild(h('button', { class: 'load-page-tab', title: 'Check the load with the driver, sign, photograph and ship', onclick: function () { go('ship', ld.id); } }, ['Ship out']));
     root.insertBefore(loadTabs, wrap);
+    if (ld.test) root.insertBefore(testLoadBar(ld), wrap);
     // The page tabs replace the old mobile details drawer button.
     Array.from(toolbar.querySelectorAll('button')).forEach(function (button) {
       if (button.textContent === 'Load details') button.remove();
