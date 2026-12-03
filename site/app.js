@@ -1542,11 +1542,9 @@ function calEventsFor(l) {
   if (l.stackDate) evs.push({ l: l, kind: 'stack', date: l.stackDate, time: l.stackTime || '', done: st === 'ready' || st === 'picked' });
   if (l.truckDate) evs.push({ l: l, kind: 'pickup', date: l.truckDate, time: l.truckTime || '', done: st === 'picked' });
   else {
-    // Shipping calendar: a prepped, stacking or ready load with no truck booked still shows on the day it
-    // is due to ship (ERP ship date, else the load's own date). Late ones also list in a strip above the calendar so they are not lost in a past week.
-    var stg = workflowStage(l), er = erpFor(l), due = (er && er.head.ship_date) || l.date || '', today = todayStr();
-    if (stg >= 2 && stg <= 4 && due) evs.push({ l: l, kind: 'pickup', est: true, late: due < today, due: due, date: due, time: '', done: false });
-    else if (stg === 5 && l.ship && l.ship.shippedAt) evs.push({ l: l, kind: 'pickup', est: true, shipped: true, date: isoOf(new Date(l.ship.shippedAt)), time: '', done: true });
+    // The ERP ship date is not a real date, so nothing is placed on the calendar from it. A load is on the
+    // calendar once its truck is booked. Loads waiting for a slot list down the side (calWaiting).
+    if (workflowStage(l) === 5 && l.ship && l.ship.shippedAt) evs.push({ l: l, kind: 'pickup', est: true, shipped: true, date: isoOf(new Date(l.ship.shippedAt)), time: '', done: true });
   }
   return evs;
 }
@@ -1559,7 +1557,7 @@ function eventChip(ev, withTime) {
   var cls = 'calload ev-' + ev.kind + (ev.done ? ' done' : '') + (ev.kind === 'pickup' && l.custPickup ? ' pickup-cust' : '') + (ev.est && !ev.done ? ' est' : '') + (stageTag ? ' st-' + stageTag.toLowerCase() : '') + (ev.late ? ' late' : '');
   var chip = h('button', {
     class: cls,
-    title: (ev.shipped ? 'Shipped \u00b7 ' : ev.est ? 'Due to ship' + (ev.late ? ' ' + ev.due.slice(5).replace('-', '/') + ', late' : '') + ', no truck booked \u00b7 ' : names[ev.kind].replace(/^\S+\s?/, '') + (ev.kind === 'pickup' && l.truckCo ? l.truckCo + ' \u00b7 ' : '')) + (l.customer || '') + (stageTag ? ' \u00b7 ' + workflowLabel(l) : '') + (ev.shipped ? '' : ev.est ? ' \u2014 drag to a day and time to book the truck' : ' \u2014 drag to move'),
+    title: (ev.shipped ? 'Shipped \u00b7 ' : ev.est ? 'No ship slot yet \u00b7 ' : names[ev.kind].replace(/^\S+\s?/, '') + (ev.kind === 'pickup' && l.truckCo ? l.truckCo + ' \u00b7 ' : '')) + (l.customer || '') + (stageTag ? ' \u00b7 ' + workflowLabel(l) : '') + (ev.shipped ? '' : ev.est ? ' \u2014 drag onto a day and time to give it a slot' : ' \u2014 drag to move'),
     draggable: isYard() || ev.shipped ? 'false' : 'true',
     onclick: function (e) { e.stopPropagation(); calendarEventDlg(ev); }
   }, [(ev.done ? '\u2713 ' : '') + (ev.est ? (l.custPickup ? '\ud83c\udfe0' : '\ud83d\ude9a') : names[ev.kind]) + ' ' + (withTime && ev.time ? fmt12(ev.time) + ' ' : '') + (l.loadNo ? '#' + l.loadNo + ' ' : '') + (l.customer || ''), stageTag ? h('span', { class: 'caltag' }, [stageTag]) : null, ev.late ? h('span', { class: 'caltag latetag' }, ['LATE ' + ev.due.slice(5).replace('-', '/')]) : null]);
@@ -1606,17 +1604,26 @@ function calModeBtns() {
   }
   return h('div', { style: 'display:flex;gap:6px;margin-left:auto' }, [mb('week', 'Week'), mb('month', 'Month')]);
 }
-function calLateStrip() {
-  var late = [];
-  state.loads.forEach(function (l) { calEventsFor(l).forEach(function (ev) { if (ev.late) late.push(ev); }); });
-  if (!late.length) return null;
-  late.sort(function (a, b) { return a.due.localeCompare(b.due); });
-  return h('div', { class: 'callate' }, [h('div', { class: 'callate-head' }, [h('b', null, [late.length + ' past the ship date, not shipped']), h('span', null, [isYard() ? '' : 'Drag one onto a day and time to book its truck.'])]), h('div', { class: 'callate-list' }, late.map(function (ev) { return eventChip(ev, false); }))]);
+/* Loads that are prepped, being stacked or ready to ship and have no truck slot yet. They list down the
+   side of the shipping calendar; drag one onto a day and time (or tap it) to give it a slot. */
+function calWaiting() {
+  var groups = [[4, 'Ready to ship'], [3, 'To stack'], [2, 'Prepped']];
+  var kids = [h('h3', null, ['Waiting for a ship slot']), h('p', { class: 'sub', style: 'margin:0 0 8px;font-size:12px' }, ['Drag a load onto a day and time, or tap it to pick one.'])], total = 0;
+  groups.forEach(function (g) {
+    var ls = state.loads.filter(function (l) { return workflowStage(l) === g[0] && !l.truckDate; })
+      .sort(function (a, b) { return String(a.loadNo || '').localeCompare(String(b.loadNo || ''), undefined, { numeric: true }); });
+    if (!ls.length) return;
+    total += ls.length;
+    kids.push(h('div', { class: 'calwait-head' }, [g[1] + ' \u00b7 ' + ls.length]));
+    ls.forEach(function (l) { kids.push(eventChip({ l: l, kind: 'pickup', est: true, date: todayStr(), time: '', done: false }, false)); });
+  });
+  if (!total) kids.push(h('div', { class: 'tiresempty', style: 'padding:6px 0' }, ['Every prepped and ready load has a slot.']));
+  return h('div', { class: 'unschedpanel calwait' }, kids);
 }
 function calLegend() {
   function dot(cls, label) { return h('span', { class: 'legit' }, [h('span', { class: 'legdot ' + cls }), label]); }
   return h('div', { class: 'callegend' }, [
-    dot('ev-pickup', 'Ships, truck booked'), dot('est', 'Due to ship, no truck booked'), dot('pickup-cust', 'Customer pickup'), dot('done', 'Shipped \u2713'),
+    dot('st-ready', 'Ships, ready'), dot('st-prepped', 'Ships, still prepped or stacking'), dot('pickup-cust', 'Customer pickup'), dot('done', 'Shipped \u2713'),
     calShipOnly ? null : dot('ev-prep', 'Prep'), calShipOnly ? null : dot('ev-stack', 'Stack'),
     h('button', { class: 'btn small' + (calShipOnly ? ' primary' : ' ghost'), style: 'margin-left:auto', title: 'Hide prep and stacking appointments and show only what ships', onclick: function () { calShipOnly = !calShipOnly; renderRoute(); } }, [calShipOnly ? 'Shipping only \u2713' : 'Shipping only'])
   ]);
@@ -1684,7 +1691,7 @@ function unschedPanel() {
 }
 function calSplit(wrap) {
   if (isYard()) return wrap;
-  return h('div', { class: 'calsplit' }, [unschedPanel(), wrap]);
+  return h('div', { class: 'calsplit' }, [h('div', { class: 'calside' }, [calWaiting(), unschedPanel()]), wrap]);
 }
 function buildDayMap() {
   var byKey = {};   // iso -> hourKey -> [events]
@@ -1719,8 +1726,7 @@ function renderWeek() {
       h('button', { class: 'btn small', onclick: function () { calWeekStart = isoOf(weekSunday(new Date())); renderRoute(); } }, ['This week']),
       calModeBtns()
     ]),
-    calLegend(),
-    calLateStrip()
+    calLegend()
   ]);
   var grid = h('div', { class: 'weekgrid' });
   grid.appendChild(h('div', { class: 'wtimehead' }));
@@ -1766,8 +1772,7 @@ function renderCalendar() {
       h('button', { class: 'btn small', onclick: function () { calMonth = monthKey(new Date()); renderRoute(); } }, ['Today']),
       calModeBtns()
     ]),
-    calLegend(),
-    calLateStrip()
+    calLegend()
   ]);
   var grid = h('div', { class: 'calgrid' });
   ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'].forEach(function (d) { grid.appendChild(h('div', { class: 'caldow' }, [d])); });
@@ -1814,18 +1819,18 @@ function calendarEventDlg(ev) {
     if(status.value!==originalStatus){l.status=status.value==='prepped'?'prep':status.value;l.prepped=['prepped','stack','ready','picked'].includes(status.value);}
     // Empty time explicitly means an all-day/no-time appointment.
     if(target==='pickup')l.truckTime=time.value;
-    close();setEvent(l,target,date.value,time.value);toast(ev.est?'Truck booked':'Appointment updated');
-  }},[ev.est?'Book the truck':'Save changes']);
+    close();setEvent(l,target,date.value,time.value);toast(ev.est?'On the shipping calendar':'Appointment updated');
+  }},[ev.est?'Put it on the calendar':'Save changes']);
   var remove=ev.est?null:h('button',{class:'btn danger',onclick:function(){
     if(isYard())return;
     clearEvent(l,ev.kind);close();renderRoute();toast('Appointment removed. The load is still available.');
   }},['Remove appointment']);
-  if(ev.est){kind.disabled=true;if(ev.shipped){date.disabled=true;time.disabled=true;status.disabled=true;}if(ev.late)date.value=todayStr();}
+  if(ev.est){kind.disabled=true;if(ev.shipped){date.disabled=true;time.disabled=true;status.disabled=true;}}
   scrim.appendChild(h('div',{class:'modal small'},[
     h('div',{class:'modal-head'},[h('h2',null,['Load '+(l.loadNo?'#'+l.loadNo:'appointment')]),h('button',{class:'iconbtn','aria-label':'Close appointment',onclick:close},['×'])]),
     h('div',{class:'modal-body',style:'display:grid;gap:14px'},[
       h('strong',null,[l.customer||'No customer']),field('Task',kind),field('Date',date),field('Time (optional)',time),field('Load progress',status),
-      h('p',{class:'sub'},[ev.shipped?'This load shipped. Open it to see the signed record.':ev.est?'No truck is booked yet. This is the day the load is due to ship'+(ev.late?', and it is late':'')+'. Set the date and time the truck is coming and save to book it.':'Removing this appointment keeps the load, paperwork and other appointments. Changing progress updates the load across the app.']),feedback,
+      h('p',{class:'sub'},[ev.shipped?'This load shipped. Open it to see the signed record.':ev.est?'This load has no ship slot yet. Set the day and time it ships and save.':'Removing this appointment keeps the load, paperwork and other appointments. Changing progress updates the load across the app.']),feedback,
       h('button',{class:'btn',onclick:function(){close();openLoad(l);}},['Open load']),
       readonly||ev.shipped?null:save,readonly?null:remove
     ])
