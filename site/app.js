@@ -1541,18 +1541,28 @@ function calEventsFor(l) {
   if (l.prepDate) evs.push({ l: l, kind: 'prep', date: l.prepDate, time: l.prepTime || '', done: !!l.prepped || st === 'ready' || st === 'picked' });
   if (l.stackDate) evs.push({ l: l, kind: 'stack', date: l.stackDate, time: l.stackTime || '', done: st === 'ready' || st === 'picked' });
   if (l.truckDate) evs.push({ l: l, kind: 'pickup', date: l.truckDate, time: l.truckTime || '', done: st === 'picked' });
+  else {
+    // Shipping calendar: a prepped, stacking or ready load with no truck booked still shows on the day it
+    // is due to ship (ERP ship date, else the load's own date). Late ones also list in a strip above the calendar so they are not lost in a past week.
+    var stg = workflowStage(l), er = erpFor(l), due = (er && er.head.ship_date) || l.date || '', today = todayStr();
+    if (stg >= 2 && stg <= 4 && due) evs.push({ l: l, kind: 'pickup', est: true, late: due < today, due: due, date: due, time: '', done: false });
+    else if (stg === 5 && l.ship && l.ship.shippedAt) evs.push({ l: l, kind: 'pickup', est: true, shipped: true, date: isoOf(new Date(l.ship.shippedAt)), time: '', done: true });
+  }
   return evs;
 }
+var calShipOnly = false;
+function calStageTag(l) { var g = workflowStage(l); return g === 4 ? 'READY' : g === 3 ? 'STACKING' : g === 2 ? 'PREPPED' : ''; }
 function eventChip(ev, withTime) {
   var l = ev.l;
   var names = { prep: '\ud83d\udee0 PREP', stack: '\ud83d\udce6 STACK', pickup: l.custPickup ? '\ud83c\udfe0' : (isSemi(l) && !l.stackDate ? '\ud83d\ude9a STACK & SHIP' : '\ud83d\ude9a') };
-  var cls = 'calload ev-' + ev.kind + (ev.done ? ' done' : '') + (ev.kind === 'pickup' && l.custPickup ? ' pickup-cust' : '');
+  var stageTag = ev.kind === 'pickup' && !ev.done ? calStageTag(l) : '';
+  var cls = 'calload ev-' + ev.kind + (ev.done ? ' done' : '') + (ev.kind === 'pickup' && l.custPickup ? ' pickup-cust' : '') + (ev.est && !ev.done ? ' est' : '') + (stageTag ? ' st-' + stageTag.toLowerCase() : '') + (ev.late ? ' late' : '');
   var chip = h('button', {
     class: cls,
-    title: names[ev.kind].replace(/^\S+\s?/, '') + (ev.kind === 'pickup' && l.truckCo ? l.truckCo + ' \u00b7 ' : '') + (l.customer || '') + ' \u2014 drag to move',
-    draggable: isYard() ? 'false' : 'true',
+    title: (ev.shipped ? 'Shipped \u00b7 ' : ev.est ? 'Due to ship' + (ev.late ? ' ' + ev.due.slice(5).replace('-', '/') + ', late' : '') + ', no truck booked \u00b7 ' : names[ev.kind].replace(/^\S+\s?/, '') + (ev.kind === 'pickup' && l.truckCo ? l.truckCo + ' \u00b7 ' : '')) + (l.customer || '') + (stageTag ? ' \u00b7 ' + workflowLabel(l) : '') + (ev.shipped ? '' : ev.est ? ' \u2014 drag to a day and time to book the truck' : ' \u2014 drag to move'),
+    draggable: isYard() || ev.shipped ? 'false' : 'true',
     onclick: function (e) { e.stopPropagation(); calendarEventDlg(ev); }
-  }, [(ev.done ? '\u2713 ' : '') + names[ev.kind] + ' ' + (withTime && ev.time ? fmt12(ev.time) + ' ' : '') + (l.loadNo ? '#' + l.loadNo + ' ' : '') + (l.customer || '')]);
+  }, [(ev.done ? '\u2713 ' : '') + (ev.est ? (l.custPickup ? '\ud83c\udfe0' : '\ud83d\ude9a') : names[ev.kind]) + ' ' + (withTime && ev.time ? fmt12(ev.time) + ' ' : '') + (l.loadNo ? '#' + l.loadNo + ' ' : '') + (l.customer || ''), stageTag ? h('span', { class: 'caltag' }, [stageTag]) : null, ev.late ? h('span', { class: 'caltag latetag' }, ['LATE ' + ev.due.slice(5).replace('-', '/')]) : null]);
   chip.addEventListener('dragstart', function (e) { e.dataTransfer.setData('text/plain', l.id + '|' + ev.kind); });
   return chip;
 }
@@ -1596,10 +1606,19 @@ function calModeBtns() {
   }
   return h('div', { style: 'display:flex;gap:6px;margin-left:auto' }, [mb('week', 'Week'), mb('month', 'Month')]);
 }
+function calLateStrip() {
+  var late = [];
+  state.loads.forEach(function (l) { calEventsFor(l).forEach(function (ev) { if (ev.late) late.push(ev); }); });
+  if (!late.length) return null;
+  late.sort(function (a, b) { return a.due.localeCompare(b.due); });
+  return h('div', { class: 'callate' }, [h('div', { class: 'callate-head' }, [h('b', null, [late.length + ' past the ship date, not shipped']), h('span', null, [isYard() ? '' : 'Drag one onto a day and time to book its truck.'])]), h('div', { class: 'callate-list' }, late.map(function (ev) { return eventChip(ev, false); }))]);
+}
 function calLegend() {
   function dot(cls, label) { return h('span', { class: 'legit' }, [h('span', { class: 'legdot ' + cls }), label]); }
   return h('div', { class: 'callegend' }, [
-    dot('ev-prep', 'Prep'), dot('ev-stack', 'Stack'), dot('ev-pickup', 'Pickup'), dot('pickup-cust', 'Customer pickup'), dot('done', 'Done \u2713')
+    dot('ev-pickup', 'Ships, truck booked'), dot('est', 'Due to ship, no truck booked'), dot('pickup-cust', 'Customer pickup'), dot('done', 'Shipped \u2713'),
+    calShipOnly ? null : dot('ev-prep', 'Prep'), calShipOnly ? null : dot('ev-stack', 'Stack'),
+    h('button', { class: 'btn small' + (calShipOnly ? ' primary' : ' ghost'), style: 'margin-left:auto', title: 'Hide prep and stacking appointments and show only what ships', onclick: function () { calShipOnly = !calShipOnly; renderRoute(); } }, [calShipOnly ? 'Shipping only \u2713' : 'Shipping only'])
   ]);
 }
 function dropSetup(cell, iso, time) {
@@ -1671,6 +1690,7 @@ function buildDayMap() {
   var byKey = {};   // iso -> hourKey -> [events]
   state.loads.forEach(function (l) {
     calEventsFor(l).forEach(function (ev) {
+      if (calShipOnly && ev.kind !== 'pickup') return;
       var hr = 'other';
       var m = String(ev.time || '').match(/^(\d{1,2}):/);
       if (m) { var hn = +m[1]; if (hn >= 6 && hn <= 16) hr = hn; }
@@ -1699,7 +1719,8 @@ function renderWeek() {
       h('button', { class: 'btn small', onclick: function () { calWeekStart = isoOf(weekSunday(new Date())); renderRoute(); } }, ['This week']),
       calModeBtns()
     ]),
-    calLegend()
+    calLegend(),
+    calLateStrip()
   ]);
   var grid = h('div', { class: 'weekgrid' });
   grid.appendChild(h('div', { class: 'wtimehead' }));
@@ -1745,7 +1766,8 @@ function renderCalendar() {
       h('button', { class: 'btn small', onclick: function () { calMonth = monthKey(new Date()); renderRoute(); } }, ['Today']),
       calModeBtns()
     ]),
-    calLegend()
+    calLegend(),
+    calLateStrip()
   ]);
   var grid = h('div', { class: 'calgrid' });
   ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'].forEach(function (d) { grid.appendChild(h('div', { class: 'caldow' }, [d])); });
@@ -1792,19 +1814,20 @@ function calendarEventDlg(ev) {
     if(status.value!==originalStatus){l.status=status.value==='prepped'?'prep':status.value;l.prepped=['prepped','stack','ready','picked'].includes(status.value);}
     // Empty time explicitly means an all-day/no-time appointment.
     if(target==='pickup')l.truckTime=time.value;
-    close();setEvent(l,target,date.value,time.value);toast('Appointment updated');
-  }},['Save changes']);
-  var remove=h('button',{class:'btn danger',onclick:function(){
+    close();setEvent(l,target,date.value,time.value);toast(ev.est?'Truck booked':'Appointment updated');
+  }},[ev.est?'Book the truck':'Save changes']);
+  var remove=ev.est?null:h('button',{class:'btn danger',onclick:function(){
     if(isYard())return;
     clearEvent(l,ev.kind);close();renderRoute();toast('Appointment removed. The load is still available.');
   }},['Remove appointment']);
+  if(ev.est){kind.disabled=true;if(ev.shipped){date.disabled=true;time.disabled=true;status.disabled=true;}if(ev.late)date.value=todayStr();}
   scrim.appendChild(h('div',{class:'modal small'},[
     h('div',{class:'modal-head'},[h('h2',null,['Load '+(l.loadNo?'#'+l.loadNo:'appointment')]),h('button',{class:'iconbtn','aria-label':'Close appointment',onclick:close},['×'])]),
     h('div',{class:'modal-body',style:'display:grid;gap:14px'},[
       h('strong',null,[l.customer||'No customer']),field('Task',kind),field('Date',date),field('Time (optional)',time),field('Load progress',status),
-      h('p',{class:'sub'},['Removing this appointment keeps the load, paperwork and other appointments. Changing progress updates the load across the app.']),feedback,
+      h('p',{class:'sub'},[ev.shipped?'This load shipped. Open it to see the signed record.':ev.est?'No truck is booked yet. This is the day the load is due to ship'+(ev.late?', and it is late':'')+'. Set the date and time the truck is coming and save to book it.':'Removing this appointment keeps the load, paperwork and other appointments. Changing progress updates the load across the app.']),feedback,
       h('button',{class:'btn',onclick:function(){close();openLoad(l);}},['Open load']),
-      readonly?null:save,readonly?null:remove
+      readonly||ev.shipped?null:save,readonly?null:remove
     ])
   ]));
   scrim.addEventListener('click',function(e){if(e.target===scrim)close();});document.body.appendChild(scrim);
@@ -2041,7 +2064,7 @@ function renderHome(root) {
   root.appendChild(h('div', {class:'home workflow-home'}, [h('div',{class:'home-inner'},[
     h('div',{class:'homehead'},[
       h('div',null,[h('h1',null,[isYard() ? 'Yard work' : 'Load dashboard']),h('p',{class:'sub'},['Prepare → Stack → Ship. Open a load to see its details and next step.'])]),
-      h('div',{class:'viewtoggle'},[isYard()?null:h('button',{class:'btn primary',onclick:newLoad},['+ New load']),isYard()?null:h('button',{class:'btn',title:'Stack trailers to see if they fit, without making a load',onclick:startTestLoad},['\ud83e\uddea Test load']),viewBtn('board',isYard()?'Daily view':'Overview'),viewBtn('cal','Schedule')])
+      h('div',{class:'viewtoggle'},[isYard()?null:h('button',{class:'btn primary',onclick:newLoad},['+ New load']),isYard()?null:h('button',{class:'btn',title:'Stack trailers to see if they fit, without making a load',onclick:startTestLoad},['\ud83e\uddea Test load']),viewBtn('board',isYard()?'Daily view':'Overview'),viewBtn('cal','Shipping calendar')])
     ]),
     isYard() || currentHomeView==='cal' ? null : (function () {
       var waiting = (erp.loaded ? erpUnstarted() : []).filter(function (r) { return erpKind(r) === 'stack' && !erpIsOld(r); }), done = waiting.filter(function (r) { return erpProgress(r).ready; }).length;
@@ -2053,7 +2076,7 @@ function renderHome(root) {
         h('button', { class: 'btn small ghost', title: 'Check the ERP again now', onclick: function () { syncErp(true); } }, ['\u21bb'])
       ]);
     })(),
-    currentHomeView==='cal' && isYard()?h('p',{class:'sub'},['Schedule · view only. Browse upcoming prep, stacking and truck arrivals. Open a load for details; schedule changes are handled by the office.']):null,
+    currentHomeView==='cal' && isYard()?h('p',{class:'sub'},['Shipping calendar · view only. Browse what ships each day, plus upcoming prep and stacking. Open a load for details; schedule changes are handled by the office.']):null,
     currentHomeView==='cal'?null:h('div',{class:'stage-summary'},stages.map(function(stage,i){return h('button',{class:'stage-tile stage-'+i,onclick:function(){changeHomeView('board');document.getElementById('stage-'+i).scrollIntoView({behavior:'smooth',block:'start'});}},[h('strong',null,[String(stage[1].length)]),h('span',null,[stage[0]])]);})),
     currentHomeView==='cal' ? renderCalendar() : h('div',{class:'workflow-stages board',style:'--cols:'+stages.length},stages.map(function(stage,i){
       // One column per stage, soonest ship date on top. Office accounts can drag a card to another column.
