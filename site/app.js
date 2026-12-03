@@ -1302,6 +1302,8 @@ function renderErpPanel() {
   if (!el || !editor) return;
   el.innerHTML = '';
   var ld = editor.ld, r = erpFor(ld);
+  el.hidden = !!ld.test;
+  if (ld.test) return;
   if (!r) {
     el.appendChild(h('div', { class: 'tiresempty' }, [!ld.loadNo ? 'This load has no load number, so there is no ERP order to show.' : !erp.loaded ? 'Loading from the ERP…' : 'Load #' + ld.loadNo + ' is not in the ERP list.']));
     if (ld.loadNo && erp.loaded) el.appendChild(h('div', { class: 'photoadd' }, [h('button', { class: 'btn small', style: 'width:100%;justify-content:center', onclick: function () { erpLookup(ld.loadNo); } }, ['Look it up in the ERP'])]));
