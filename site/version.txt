@@ -1,1 +1,1 @@
-Rice Stacker, published from GitHub branch current on 2026-12-03. New load filter and parts links, view page, ship-out check with tires, TIN and lug nuts, test load, shipping calendar.
+Rice Stacker, published from GitHub branch current on 2026-12-11. Saves photos, signatures and load changes to the device first so a dropped signal loses nothing; shipped records keep their own trailer and tire lists.
