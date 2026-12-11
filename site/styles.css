@@ -782,3 +782,5 @@ header.top{height:auto;min-height:52px;flex-wrap:wrap;padding:10px 16px;gap:8px 
 .hometab-count{font:500 12px/1 Barlow,sans-serif;color:var(--muted);letter-spacing:0}
 .hometab.on .hometab-count{color:var(--accent)}
 @media (max-width:640px){.hometab{flex:1;justify-content:center;padding:11px 8px 10px;font-size:15px}.hometab-count{display:none}}
+.shipnote.offline{background:#fde8e4;color:#8f2a1f;font-weight:600}
+.shipnote[hidden]{display:none}

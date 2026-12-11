@@ -461,10 +461,126 @@ function thumbSVG(p, maxW, maxH) {
   return svg;
 }
 
+/* ---------- offline safety net ----------
+   The yard takes photos and signatures outside, where the signal comes and goes. So a photo, a signature
+   or a change to a load is written to this device first (IndexedDB) and then sent. If the signal drops,
+   nothing is lost: it sends on its own when the signal is back, even if the page was reloaded meanwhile. */
+var OUTBOX = (function () {
+  var dbp = null;
+  function open() {
+    if (dbp) return dbp;
+    dbp = new Promise(function (res, rej) {
+      try {
+        var rq = indexedDB.open('rs_offline', 1);
+        rq.onupgradeneeded = function () { var d = rq.result; if (!d.objectStoreNames.contains('blobs')) d.createObjectStore('blobs'); if (!d.objectStoreNames.contains('loads')) d.createObjectStore('loads'); };
+        rq.onsuccess = function () { res(rq.result); };
+        rq.onerror = function () { rej(rq.error); };
+      } catch (e) { rej(e); }
+    });
+    dbp.catch(function () {});
+    return dbp;
+  }
+  function write(store, fn) {
+    return open().then(function (d) { return new Promise(function (res) { var t = d.transaction(store, 'readwrite'); fn(t.objectStore(store)); t.oncomplete = function () { res(true); }; t.onerror = t.onabort = function () { res(false); }; }); }).catch(function () { return false; });
+  }
+  return {
+    put: function (store, key, val) { return write(store, function (s) { s.put(val, key); }); },
+    del: function (store, key) { return write(store, function (s) { s.delete(key); }); },
+    all: function (store) {
+      return open().then(function (d) { return new Promise(function (res) {
+        var out = [], c = d.transaction(store).objectStore(store).openCursor();
+        c.onsuccess = function () { var cur = c.result; if (cur) { out.push({ key: cur.key, val: cur.value }); cur.continue(); } else res(out); };
+        c.onerror = function () { res(out); };
+      }); }).catch(function () { return []; });
+    }
+  };
+})();
+var pendingUploads = {};      // storage path -> { blob, type, busy }: taken on this device, not on the server yet
+var uploadRetry = null, lastSaveFailed = false, saveFailToastAt = 0, pendLoadKeys = {}, pendTimer = null;
+function uploadsWaiting() { return Object.keys(pendingUploads).length; }
+function isOffline() { return lastSaveFailed || navigator.onLine === false; }
+/* Keep a photo or signature on this device, show it straight away, and send it when it can be sent. */
+function queueUpload(path, blob, type) {
+  type = type || 'image/jpeg';
+  pendingUploads[path] = { blob: blob, type: type };
+  if (!photoUrlCache[path]) photoUrlCache[path] = URL.createObjectURL(blob);
+  try { blob.arrayBuffer().then(function (buf) { if (pendingUploads[path]) OUTBOX.put('blobs', path, { buf: buf, type: type, ts: Date.now() }); }); } catch (e) {}
+  flushUploads(); updateSaveChip();
+}
+function flushUploads() {
+  if (uploadRetry) { clearTimeout(uploadRetry); uploadRetry = null; }
+  function sent(path) { delete pendingUploads[path]; OUTBOX.del('blobs', path); if (!dirty) lastSaveFailed = false; updateSaveChip(); }
+  Object.keys(pendingUploads).forEach(function (path) {
+    var u = pendingUploads[path];
+    if (!u || u.busy) return;
+    u.busy = true;
+    RS_STORAGE.uploadPhoto(path, u.blob, u.type).then(function () { sent(path); }).catch(function (err) {
+      var msg = String((err && (err.message || err.error)) || '') + ' ' + String((err && (err.statusCode || err.status)) || '');
+      if (/already exists|duplicate|\b409\b/i.test(msg)) { sent(path); return; }   // it was sent before; only the answer got lost
+      u.busy = false;
+      lastSaveFailed = true;   // no signal: the pill and the ship-out banner say so right away
+      if (!uploadRetry) uploadRetry = setTimeout(flushUploads, 8000);
+      updateSaveChip();
+    });
+  });
+}
+/* Unsaved changes to loads are copied to this device, so a reload or a closed tab cannot lose them. */
+function keepPendingLoads() {
+  if (pendTimer) { clearTimeout(pendTimer); pendTimer = null; }
+  if (practiceSession || !state || !lastSavedSnap) return;
+  computeDiff().loads.upsert.forEach(function (l) { pendLoadKeys[l.id] = 1; OUTBOX.put('loads', l.id, { load: JSON.parse(JSON.stringify(l)), ts: Date.now() }); });
+}
+function clearPendingLoads() { Object.keys(pendLoadKeys).forEach(function (id) { OUTBOX.del('loads', id); }); pendLoadKeys = {}; }
+/* On start: pick up anything this device was still holding from last time and send it. */
+function restoreOffline() {
+  OUTBOX.all('blobs').then(function (rows) {
+    rows.forEach(function (r) {
+      if (!r.val || !r.val.buf || pendingUploads[r.key]) return;
+      var blob = new Blob([r.val.buf], { type: r.val.type || 'image/jpeg' });
+      pendingUploads[r.key] = { blob: blob, type: r.val.type || 'image/jpeg' };
+      photoUrlCache[r.key] = URL.createObjectURL(blob);
+    });
+    if (rows.length) { flushUploads(); updateSaveChip(); if (route.view === 'ship' || route.view === 'view') renderRoute(); }
+  });
+  OUTBOX.all('loads').then(function (rows) {
+    var n = 0;
+    rows.forEach(function (r) {
+      var p = r.val && r.val.load, i = -1;
+      if (!p || !p.id) { OUTBOX.del('loads', r.key); return; }
+      state.loads.forEach(function (l, k) { if (l.id === p.id) i = k; });
+      if (i < 0) {
+        // Not on the server. A load made here and never saved comes back; one that was saved before and is
+        // gone now was deleted by someone else, so it stays gone.
+        if (p.version) { OUTBOX.del('loads', r.key); return; }
+        state.loads.unshift(p);
+      } else {
+        var cur = state.loads[i];
+        if ((p.updated || 0) <= (cur.updated || 0) && loadSnap(p) === loadSnap(cur)) { OUTBOX.del('loads', r.key); return; }
+        if ((p.updated || 0) < (cur.updated || 0)) { OUTBOX.del('loads', r.key); return; }   // the server copy is newer
+        if ((cur.version || 0) === (p.version || 0)) state.loads[i] = Object.assign(p, { version: cur.version });
+        else {
+          // Someone else changed this load meanwhile. Keep their copy and lay the yard's work from this
+          // device on top: photos, tires, parts location, prep and the ship-out record.
+          var have = {}; (cur.photos || []).forEach(function (ph) { have[ph.id] = 1; });
+          (p.photos || []).forEach(function (ph) { if (!have[ph.id]) cur.photos.push(ph); });
+          cur.tires = p.tires || cur.tires; cur.partsLocation = p.partsLocation || cur.partsLocation; cur.prepped = cur.prepped || !!p.prepped;
+          if (p.ship && Object.keys(p.ship).length) { cur.ship = p.ship; if (p.ship.shippedAt) cur.status = 'picked'; }
+          cur.updated = Date.now();
+        }
+      }
+      pendLoadKeys[p.id] = 1; n++;
+    });
+    if (n) { markDirty(); renderRoute(); toast(n + ' load' + (n > 1 ? 's' : '') + ' had changes saved on this device. Sending ' + (n > 1 ? 'them' : 'it') + ' now.'); }
+  });
+}
+window.addEventListener('online', function () { flushUploads(); if (dirty) saveNow(); updateSaveChip(); });
+window.addEventListener('offline', function () { updateSaveChip(); });
+
 /* ---------- photos (Supabase storage) ---------- */
 var photoUrlCache = {};    // storage path -> displayable url (object url or signed url)
 function getPhotoURL(ph, cb) {
   if (photoUrlCache[ph.file]) { cb(photoUrlCache[ph.file]); return; }
+  if (pendingUploads[ph.file]) { photoUrlCache[ph.file] = URL.createObjectURL(pendingUploads[ph.file].blob); cb(photoUrlCache[ph.file]); return; }
   RS_STORAGE.photoUrl(ph.file).then(function (u) {
     if (u) photoUrlCache[ph.file] = u;
     cb(u);
@@ -481,6 +597,7 @@ function markDirty() {
   if (editor && isTestLoad(editor.ld) && route.view === 'editor') { updateSaveChip(); if (!dirty) return; }
   dirty = true;
   if (!dirtySince) dirtySince = Date.now();
+  if (!pendTimer) pendTimer = setTimeout(keepPendingLoads, 400);
   updateSaveChip();
   if (saveTimer) clearTimeout(saveTimer);
   // save quickly after a pause — but never let continuous editing hold a save
@@ -509,6 +626,18 @@ function updateSaveChip() {
     if (btn) { btn.disabled = true; btn.textContent = 'Not saved'; }
     return;
   }
+  var waiting = uploadsWaiting(), off = isOffline(), sb = document.getElementById('shipOffline');
+  if (sb) sb.hidden = !(off && (dirty || waiting));
+  if (off && (dirty || waiting)) {
+    set('dirty', '\u26a0', 'No signal \u00b7 saved on this device' + (waiting ? ' \u00b7 ' + waiting + ' photo' + (waiting > 1 ? 's' : '') + ' or signature' + (waiting > 1 ? 's' : '') + ' to send' : ''));
+    if (btn) { btn.disabled = false; btn.textContent = 'Try now'; }
+    return;
+  }
+  if (waiting && !dirty && !saving) {
+    set('busy', '\u25cc', 'Sending ' + waiting + ' photo' + (waiting > 1 ? 's' : '') + ' or signature' + (waiting > 1 ? 's' : '') + '\u2026');
+    if (btn) { btn.disabled = true; btn.textContent = 'Sending\u2026'; }
+    return;
+  }
   if (RS_STORAGE.mock) {
     if (saving || dirty) set('dirty', '●', 'DEV MODE — saving in-memory only');
     else set('quiet', '·', 'DEV MODE (no config.js)');
@@ -530,10 +659,13 @@ function updateSaveChip() {
   }
 }
 var lastSavedSnap = null;   // {profiles: {id: json}, loads: {id: json}, folders: json, settings: {k: json}}
+/* What a load looks like for "has it changed": everything but the version counter. Each save bumps the
+   version, and counting that as a change made the app save the same load over and over without end. */
+function loadSnap(l) { return JSON.stringify(l, function (k, v) { return k === 'version' && this === l ? undefined : v; }); }
 function snapOf(state0) {
   var s = { profiles: {}, loads: {}, folders: JSON.stringify(state0.folders || []), settings: {} };
   state0.profiles.forEach(function (p) { s.profiles[p.id] = JSON.stringify(p); });
-  state0.loads.forEach(function (l) { s.loads[l.id] = JSON.stringify(l); });
+  state0.loads.forEach(function (l) { s.loads[l.id] = loadSnap(l); });
   ['keys', 'seedRev', 'groupsRev', 'tireStyles', 'tireTINs', 'roles'].forEach(function (k) { s.settings[k] = JSON.stringify(state0[k] === undefined ? null : state0[k]); });
   return s;
 }
@@ -548,7 +680,7 @@ function computeDiff() {
   Object.keys(snap.profiles).forEach(function (id) { if (!seenP[id]) diff.profiles.remove.push(id); });
   state.loads.forEach(function (l) {
     seenL[l.id] = 1;
-    if (snap.loads[l.id] !== JSON.stringify(l)) diff.loads.upsert.push(l);
+    if (snap.loads[l.id] !== loadSnap(l)) diff.loads.upsert.push(l);
   });
   Object.keys(snap.loads).forEach(function (id) { if (!seenL[id]) diff.loads.remove.push(id); });
   var foldersNow = JSON.stringify(state.folders || []);
@@ -571,6 +703,7 @@ function saveNow() {
   var diff = computeDiff();
   RS_STORAGE.saveDiff(diff).then(function () {
     saving = false;
+    lastSaveFailed = false;
     lastSavedAt = Date.now();
     // Credit only what was actually written. Edits made while the save was in
     // flight stay in the diff, so they can never be silently marked as saved.
@@ -582,12 +715,16 @@ function saveNow() {
     queuedSave = false;
     if (more) { dirty = true; updateSaveChip(); setTimeout(saveNow, 50); return; }
     dirty = false; dirtySince = null;
+    clearPendingLoads();
     updateSaveChip();
     if (manualSave) { manualSave = false; toast('✓ All changes saved'); }
   }).catch(function (err) {
     manualSave = false;
     saving = false;
-    toast('Save failed' + (err && err.message ? ' — ' + err.message : '') + '. Will retry.', true);
+    lastSaveFailed = true;
+    keepPendingLoads();
+    // Say it once a minute at most. The pill at the top shows the state the whole time.
+    if (Date.now() - saveFailToastAt > 60000) { saveFailToastAt = Date.now(); toast(navigator.onLine === false ? 'No signal. Your work is saved on this device and will send when the signal is back.' : 'Could not reach the server' + (err && err.message ? ' (' + err.message + ')' : '') + '. Your work is saved on this device and will keep trying.', true); }
     dirty = true;
     setTimeout(saveNow, 5000);
     updateSaveChip();
@@ -597,6 +734,7 @@ window.addEventListener('beforeunload', function (e) {
   if (dirty) { e.preventDefault(); e.returnValue = ''; }
 });
 document.addEventListener('visibilitychange', function () {
+  if (document.hidden && dirty) keepPendingLoads();   // the camera app can push the browser out of memory
   if (document.hidden && dirty && !saving) saveNow();
 });
 window.addEventListener('pagehide', function () {
@@ -654,6 +792,7 @@ function startApp() {
     if (!isYard() && migrateGroups(state)) changed = true;
     if (changed) markDirty();
     renderRoute();
+    restoreOffline();
     loadErp(true);
     if (!window.__erpTimer) window.__erpTimer = setInterval(function () { if (!document.hidden) syncErp(false); }, 10 * 60000);
     // Learning tools are optional and opened through Help.
@@ -1193,12 +1332,25 @@ function erpChanged() {
   if (route.view === 'home' && !document.querySelector('.loadrow.open, .loadcard.open')) renderRoute();
   else if (route.view === 'editor') renderErpPanel();
 }
+/* Shipped records made before the record kept its own lists: copy the lists in while the ERP still has them. */
+function freezeShipRecords() {
+  if (isYard() || !state) return;
+  var n = 0;
+  state.loads.forEach(function (ld) {
+    var rec = ld.ship;
+    if ((ld.status || 'prep') !== 'picked' || !rec || !rec.shippedAt || rec.trailerList || !erpFor(ld)) return;
+    var ti = shipTires(ld);
+    rec.trailerList = shipTrailers(ld); rec.tireRows = ti.rows; rec.tireUnknown = ti.unknown || 0; n++;
+  });
+  if (n) markDirty();
+}
 function loadErp(thenSync) {
   if (!RS_STORAGE.erpLoads) return;
   RS_STORAGE.erpLoads().then(function (rows) {
     erp.rows = {}; erp.at = 0; erpLinkCache = null;
     rows.forEach(function (r) { erp.rows[r.load_no] = r; var t = Date.parse(r.fetched_at) || 0; if (t > erp.at) erp.at = t; });
     erp.loaded = true; erp.error = '';
+    freezeShipRecords();
     erpChanged();
     if (thenSync && Date.now() - erp.at > 10 * 60000) syncErp(false);
   }).catch(function (e) { erp.loaded = true; erp.error = (e && e.message) || 'Could not read the ERP load list'; erpChanged(); });
@@ -2624,17 +2776,12 @@ function addPhotos(ld, fileList, done) {
         if (!blob) { if (--remaining === 0 && done) done(); return; }
         var id = uid();
         var path = 'photos/' + id + '.jpg';
-        photoUrlCache[path] = URL.createObjectURL(blob);   // instant preview
-        RS_STORAGE.uploadPhoto(path, blob).then(function () {
-          ld.photos.push({ id: id, file: path, ts: Date.now() });
-          ld.updated = Date.now();
-          markDirty();
-          if (--remaining === 0 && done) done();
-        }).catch(function (err) {
-          delete photoUrlCache[path];
-          toast('Photo upload failed' + (err && err.message ? ': ' + err.message : ''), true);
-          if (--remaining === 0 && done) done();
-        });
+        // On the load and on this device at once; the upload follows when there is signal.
+        ld.photos.push({ id: id, file: path, ts: Date.now() });
+        ld.updated = Date.now();
+        queueUpload(path, blob, 'image/jpeg');
+        markDirty();
+        if (--remaining === 0 && done) done();
       }, 'image/jpeg', 0.72);
     };
     img.onerror = function () { URL.revokeObjectURL(url); if (--remaining === 0 && done) done(); };
@@ -4352,7 +4499,8 @@ function signaturePad(onSave) {
 }
 function renderShip(root, ld) {
   var rec = shipRec(ld), done = !!rec.shippedAt, locked = done;
-  var trailers = shipTrailers(ld), tireInfo = shipTires(ld), tires = tireInfo.rows, items = ld.items || [];
+  // A shipped record shows the lists it was signed against, not whatever the ERP says later.
+  var trailers = done && rec.trailerList ? rec.trailerList : shipTrailers(ld), tireInfo = done && rec.tireRows ? { rows: rec.tireRows, unknown: rec.tireUnknown || 0 } : shipTires(ld), tires = tireInfo.rows, items = ld.items || [];
   var erpNotDone = done || !erpFor(ld) ? 0 : (erpFor(ld).trailers || []).filter(function (t) { return erpStage(t).k !== 'done'; }).length;
   function tinOf(t) { return rec.tins[t.key] != null ? rec.tins[t.key] : (t.tin || ''); }
   var partsLinks = erpLinksFor(ld.loadNo).filter(function (k) { return k.sure && k.no && erp.rows[k.no] && erpKind(erp.rows[k.no]) === 'parts'; });
@@ -4386,11 +4534,9 @@ function renderShip(root, ld) {
       } else if (locked) box.appendChild(h('div', { class: 'tiresempty' }, ['Not signed']));
       else box.appendChild(signaturePad(function (blob, fail) {
         var path = 'loads/' + ld.id + '/sign/' + uid() + '.png';
-        photoUrlCache[path] = URL.createObjectURL(blob);
-        RS_STORAGE.uploadPhoto(path, blob, 'image/png').then(function () {
-          rec.sign[key] = { file: path, ts: Date.now(), name: rec.driver || '' };
-          touch(); draw(); refreshFoot();
-        }).catch(function (e) { delete photoUrlCache[path]; toast('Could not save the signature' + (e && e.message ? ': ' + e.message : ''), true); fail(); });
+        rec.sign[key] = { file: path, ts: Date.now(), name: rec.driver || '' };
+        queueUpload(path, blob, 'image/png');
+        touch(); draw(); refreshFoot();
       }));
     }
     draw();
@@ -4494,13 +4640,13 @@ function renderShip(root, ld) {
     if (done) {
       foot.appendChild(h('div', { class: 'shipdone' }, ['Shipped ' + when(rec.shippedAt) + ' by ' + (rec.shippedBy || 'the yard') + (rec.mismatches ? ' · ' + rec.mismatches + ' count' + (rec.mismatches > 1 ? 's' : '') + ' did not match the paperwork' : '')]));
       foot.appendChild(h('button', { class: 'btn', onclick: function () { document.body.classList.add('print-ship'); setTimeout(function () { window.print(); setTimeout(function () { document.body.classList.remove('print-ship'); }, 400); }, 60); } }, ['Print or save as PDF']));
-      if (realRole() === 'admin' && !viewAsYard) foot.appendChild(h('button', { class: 'btn ghost', onclick: function () { confirmModal('Reopen this load? It goes back to Ready to ship and the record can be changed. The reopen is written on the record.', function () { if (!rec.history) rec.history = []; rec.history.push({ what: 'reopened', at: Date.now(), by: whoAmI(), was: rec.shippedAt }); delete rec.shippedAt; delete rec.shippedBy; ld.status = 'ready'; touch(); go('ship', ld.id); }, { okLabel: 'Reopen' }); } }, ['Reopen']));
+      if (realRole() === 'admin' && !viewAsYard) foot.appendChild(h('button', { class: 'btn ghost', onclick: function () { confirmModal('Reopen this load? It goes back to Ready to ship and the record can be changed. The reopen is written on the record.', function () { if (!rec.history) rec.history = []; rec.history.push({ what: 'reopened', at: Date.now(), by: whoAmI(), was: rec.shippedAt }); delete rec.shippedAt; delete rec.shippedBy; delete rec.trailerList; delete rec.tireRows; delete rec.tireUnknown; ld.status = 'ready'; touch(); go('ship', ld.id); }, { okLabel: 'Reopen' }); } }, ['Reopen']));
       return;
     }
     var ms = missing();
     foot.appendChild(h('div', { class: 'shipmissing' }, [ms.list.length ? 'Still needed: ' + ms.list.join(', ') + '.' : ms.mism ? ms.mism + ' count' + (ms.mism > 1 ? 's do' : ' does') + ' not match the paperwork.' : 'Everything is checked and signed.']));
     foot.appendChild(h('button', { class: 'btn primary', disabled: ms.list.length ? 'disabled' : null, onclick: function () {
-      var shipIt = function () { tires.forEach(function (t) { if (rec.tins[t.key] == null && t.tin) rec.tins[t.key] = t.tin; }); rec.tireList = tires.map(function (t) { return { style: t.style, qty: t.qty, counted: rec.tires[t.key], tin: tinOf(t), lugs: t.lugs }; }); rec.shippedAt = Date.now(); rec.shippedBy = whoAmI(); rec.mismatches = ms.mism; if (!rec.history) rec.history = []; rec.history.push({ what: 'shipped', at: rec.shippedAt, by: rec.shippedBy, driver: rec.driver || '' }); ld.status = 'picked'; ld.prepped = true; touch(); toast((ld.loadNo ? '#' + ld.loadNo : 'Load') + ' shipped. The record is under Shipped loads.'); go('home'); };
+      var shipIt = function () { tires.forEach(function (t) { if (rec.tins[t.key] == null && t.tin) rec.tins[t.key] = t.tin; }); rec.tireList = tires.map(function (t) { return { style: t.style, qty: t.qty, counted: rec.tires[t.key], tin: tinOf(t), lugs: t.lugs }; }); rec.trailerList = trailers; rec.tireRows = tires; rec.tireUnknown = tireInfo.unknown || 0; rec.shippedAt = Date.now(); rec.shippedBy = whoAmI(); rec.mismatches = ms.mism; if (!rec.history) rec.history = []; rec.history.push({ what: 'shipped', at: rec.shippedAt, by: rec.shippedBy, driver: rec.driver || '' }); ld.status = 'picked'; ld.prepped = true; touch(); toast((ld.loadNo ? '#' + ld.loadNo : 'Load') + ' shipped. The record is under Shipped loads.'); go('home'); };
       if (ms.mism) confirmModal(ms.mism + ' count' + (ms.mism > 1 ? 's do' : ' does') + ' not match the paperwork. Ship it anyway? The mismatch stays on the record.', shipIt, { okLabel: 'Ship anyway', danger: true }); else shipIt();
     } }, ['Ship load']));
   }
@@ -4511,6 +4657,7 @@ function renderShip(root, ld) {
       h('div', { class: 'viewtoggle noprint' }, [h('button', { class: 'btn backbtn', onclick: function () { go('home'); } }, [backLabel()]), h('button', { class: 'btn ghost', onclick: function () { go(isYard() ? 'editor' : 'view', ld.id); } }, ['View load'])])
     ]),
     erpFor(ld) && erpFor(ld).head.notes ? h('div', { class: 'erpnote' }, [erpFor(ld).head.notes]) : null,
+    h('div', { class: 'shipnote offline noprint', id: 'shipOffline', hidden: !(isOffline() && (dirty || uploadsWaiting())) || null }, ['No signal right now. Keep going. Photos, counts and the signature are saved on this tablet and send on their own when the signal is back. Do not sign out or clear the browser until the pill at the top says Saved.']),
     erpNotDone ? h('div', { class: 'shipnote noprint' }, ['Heads up: the ERP shows ' + erpNotDone + ' of these trailers as not finished. This does not stop the load from shipping.']) : null,
     section(1, 'Trailers on the load', trRows),
     section(2, 'Tires, wheels and lug nuts', tireRows),
@@ -6010,7 +6157,7 @@ if (RS_STORAGE.mock) {
 }
 $('brandHome').addEventListener('click', function () { go('home'); });
 $('btnLibrary').addEventListener('click', function () { go('library'); });
-$('btnSave').addEventListener('click', function () { manualSave = true; saveNow(); });
+$('btnSave').addEventListener('click', function () { manualSave = true; flushUploads(); saveNow(); });
 if (!RS_STORAGE.mock) {
   var soBtn = h('button', { class: 'btn small ghost', title: 'Sign out', onclick: function () {
     RS_STORAGE.signOut().then(function () { location.reload(); });
